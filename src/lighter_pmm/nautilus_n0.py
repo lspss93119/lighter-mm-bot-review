@@ -9,9 +9,9 @@ and the future managed-order ownership predicate.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from decimal import Decimal
-from time import monotonic
+from time import monotonic, time_ns
 from typing import Any, Final, cast
 
 _SUBTRACTABLE_ORDER_STATUS_NAMES: Final[frozenset[str]] = frozenset(
@@ -134,6 +134,10 @@ class ManagedOrderGuard:
         return tags is not None and expected.tag in tags
 
 
+class MakerOnlyApiKeyConfirmationRequired(RuntimeError):
+    """Raised before N0 can construct an execution-capable live node."""
+
+
 @dataclass(frozen=True, slots=True)
 class NautilusLighterN0Config:
     """Explicit non-secret inputs for constructing an isolated N0 live node."""
@@ -145,6 +149,7 @@ class NautilusLighterN0Config:
     node_name: str = "LIGHTER-N0-QUALIFICATION-001"
     reconciliation_lookback_mins: int = 60
     accepted_buffer_ns: int = 0
+    maker_only_api_key_confirmed: bool = False
 
     def __post_init__(self) -> None:
         for name in ("trader_id", "account_id", "instrument_id", "node_name"):
@@ -156,17 +161,26 @@ class NautilusLighterN0Config:
             raise ValueError("reconciliation_lookback_mins must be positive")
         if isinstance(self.accepted_buffer_ns, bool) or self.accepted_buffer_ns < 0:
             raise ValueError("accepted_buffer_ns must be a non-negative integer")
+        if not isinstance(self.maker_only_api_key_confirmed, bool):
+            raise ValueError("maker_only_api_key_confirmed must be a boolean")
+
+
+def _require_maker_only_api_key_confirmation(config: NautilusLighterN0Config) -> None:
+    if not config.maker_only_api_key_confirmed:
+        raise MakerOnlyApiKeyConfirmationRequired(
+            "N0 live execution qualification requires an operator-confirmed maker-only API key "
+            "because Nautilus Lighter execution startup can auto-submit ApproveIntegrator for a "
+            "non-maker-only key"
+        )
 
 
 @dataclass(frozen=True, slots=True)
-class ReadOnlyCounters:
-    """Counters for the N0 path; no command path increments them."""
+class AccountStateCounts:
+    """Sanitized account/instrument counts captured from Nautilus Cache."""
 
-    create_attempts: int = 0
-    modify_attempts: int = 0
-    cancel_attempts: int = 0
-    cancel_all_attempts: int = 0
-    signed_trading_tx_attempts: int = 0
+    open_order_count: int
+    inflight_order_count: int
+    open_position_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,18 +188,50 @@ class ReadOnlyQualificationSnapshot:
     """Sanitized cache/readiness evidence returned by the optional smoke."""
 
     instrument_ready: bool
-    public_l2_ready: bool
-    private_account_ready: bool
-    positions_ready: bool
+    initial_public_book_ready: bool
+    public_l2_live_update_seen: bool
+    private_streams_ready: bool
     startup_reconciliation: bool
     order_book_available: bool
     own_order_book_available: bool
-    open_orders_available: bool
-    inflight_orders_available: bool
     effective_bbo_available: bool
     node_running: bool
+    initial_book_update_count: int | None
+    final_book_update_count: int | None
+    pre_open_order_count: int | None
+    post_open_order_count: int | None
+    pre_inflight_order_count: int | None
+    post_inflight_order_count: int | None
+    pre_position_count: int | None
+    post_position_count: int | None
     clean_shutdown: bool = False
-    counters: ReadOnlyCounters = field(default_factory=ReadOnlyCounters)
+
+
+def _account_state_counts(
+    cache: Any,
+    instrument_id: Any,
+    account_id: Any,
+) -> AccountStateCounts:
+    return AccountStateCounts(
+        open_order_count=int(
+            cache.orders_open_count(
+                instrument_id=instrument_id,
+                account_id=account_id,
+            )
+        ),
+        inflight_order_count=int(
+            cache.orders_inflight_count(
+                instrument_id=instrument_id,
+                account_id=account_id,
+            )
+        ),
+        open_position_count=int(
+            cache.positions_open_count(
+                instrument_id=instrument_id,
+                account_id=account_id,
+            )
+        ),
+    )
 
 
 def _read_only_exec_engine_config(config: NautilusLighterN0Config) -> Any:
@@ -210,6 +256,8 @@ def build_read_only_node(config: NautilusLighterN0Config) -> Any:
     so Nautilus can own private account streams and startup reconciliation; the
     caller must explicitly invoke ``run_read_only_qualification`` to connect.
     """
+
+    _require_maker_only_api_key_confirmation(config)
 
     from nautilus_trader.adapters.lighter import (  # type: ignore[import-not-found]
         LIGHTER,
@@ -271,8 +319,9 @@ def inspect_cache(
     node: Any,
     config: NautilusLighterN0Config,
     *,
+    initial_book_update_count: int | None = None,
+    pre_account_counts: AccountStateCounts | None = None,
     clean_shutdown: bool = False,
-    startup_reconciliation: bool = False,
 ) -> ReadOnlyQualificationSnapshot:
     """Read sanitized readiness state from Nautilus Cache without side effects."""
 
@@ -284,37 +333,85 @@ def inspect_cache(
     instrument_ready = cache.instrument(instrument_id) is not None
     order_book = cache.order_book(instrument_id)
     own_order_book = cache.own_order_book(instrument_id)
-    account = cache.account(account_id)
-    positions = cache.positions(instrument_id=instrument_id, account_id=account_id)
-    open_orders = cache.orders_open(instrument_id=instrument_id, account_id=account_id)
-    inflight_orders = cache.orders_inflight(
-        instrument_id=instrument_id,
-        account_id=account_id,
-    )
-    positions_ready = account is not None and positions is not None
     node_running = bool(getattr(node, "is_running", False))
+    final_book_update_count = int(order_book.update_count) if order_book is not None else None
+    initial_public_book_ready = bool(
+        order_book is not None
+        and order_book.best_bid_price() is not None
+        and order_book.best_ask_price() is not None
+    )
+    public_l2_live_update_seen = bool(
+        node_running
+        and initial_book_update_count is not None
+        and final_book_update_count is not None
+        and final_book_update_count > initial_book_update_count
+    )
     effective_bbo_available = False
     if order_book is not None:
         bbo = EffectiveBookPolicy(config.accepted_buffer_ns).bbo(
             order_book,
             own_order_book,
-            ts_now=None if config.accepted_buffer_ns == 0 else order_book.ts_last,
+            ts_now=None if config.accepted_buffer_ns == 0 else time_ns(),
         )
         effective_bbo_available = bbo.bid_price is not None and bbo.ask_price is not None
 
+    post_account_counts = (
+        _account_state_counts(cache, instrument_id, account_id)
+        if pre_account_counts is not None
+        else None
+    )
+
     return ReadOnlyQualificationSnapshot(
         instrument_ready=instrument_ready,
-        public_l2_ready=order_book is not None,
-        private_account_ready=account is not None,
-        positions_ready=positions_ready,
+        initial_public_book_ready=initial_public_book_ready,
+        public_l2_live_update_seen=public_l2_live_update_seen,
+        private_streams_ready=node_running,
+        startup_reconciliation=node_running,
         order_book_available=order_book is not None,
         own_order_book_available=own_order_book is not None,
-        open_orders_available=open_orders is not None,
-        inflight_orders_available=inflight_orders is not None,
         effective_bbo_available=effective_bbo_available,
         node_running=node_running,
+        initial_book_update_count=initial_book_update_count,
+        final_book_update_count=final_book_update_count,
+        pre_open_order_count=(
+            pre_account_counts.open_order_count if pre_account_counts is not None else None
+        ),
+        post_open_order_count=(
+            post_account_counts.open_order_count if post_account_counts is not None else None
+        ),
+        pre_inflight_order_count=(
+            pre_account_counts.inflight_order_count if pre_account_counts is not None else None
+        ),
+        post_inflight_order_count=(
+            post_account_counts.inflight_order_count if post_account_counts is not None else None
+        ),
+        pre_position_count=(
+            pre_account_counts.open_position_count if pre_account_counts is not None else None
+        ),
+        post_position_count=(
+            post_account_counts.open_position_count if post_account_counts is not None else None
+        ),
         clean_shutdown=clean_shutdown,
-        startup_reconciliation=startup_reconciliation or node_running,
+    )
+
+
+def _qualification_ready(snapshot: ReadOnlyQualificationSnapshot) -> bool:
+    return bool(
+        snapshot.node_running
+        and snapshot.private_streams_ready
+        and snapshot.startup_reconciliation
+        and snapshot.instrument_ready
+        and snapshot.initial_public_book_ready
+        and snapshot.public_l2_live_update_seen
+        and snapshot.order_book_available
+        and snapshot.own_order_book_available
+        and snapshot.effective_bbo_available
+        and snapshot.pre_open_order_count is not None
+        and snapshot.post_open_order_count is not None
+        and snapshot.pre_inflight_order_count is not None
+        and snapshot.post_inflight_order_count is not None
+        and snapshot.pre_position_count is not None
+        and snapshot.post_position_count is not None
     )
 
 
@@ -329,24 +426,44 @@ async def run_read_only_qualification(
     if timeout_seconds <= 0 or poll_interval_seconds <= 0:
         raise ValueError("qualification timeouts must be positive")
 
+    _require_maker_only_api_key_confirmation(config)
     node = build_read_only_node(config)
     run_task = asyncio.create_task(node.run_async())
+    initial_book_update_count: int | None = None
+    pre_account_counts: AccountStateCounts | None = None
     latest = inspect_cache(node, config)
     deadline = monotonic() + timeout_seconds
     run_error: BaseException | None = None
     try:
-        while monotonic() < deadline and not (
-            latest.instrument_ready
-            and latest.public_l2_ready
-            and latest.private_account_ready
-            and latest.order_book_available
-            and latest.own_order_book_available
-        ):
+        while monotonic() < deadline:
+            latest = inspect_cache(
+                node,
+                config,
+                initial_book_update_count=initial_book_update_count,
+                pre_account_counts=pre_account_counts,
+            )
+            if latest.node_running:
+                if pre_account_counts is None:
+                    from nautilus_trader.model import AccountId, InstrumentId
+
+                    pre_account_counts = _account_state_counts(
+                        node.cache,
+                        InstrumentId.from_str(config.instrument_id),
+                        AccountId.from_str(config.account_id),
+                    )
+                if initial_book_update_count is None and latest.initial_public_book_ready:
+                    initial_book_update_count = latest.final_book_update_count
+                latest = inspect_cache(
+                    node,
+                    config,
+                    initial_book_update_count=initial_book_update_count,
+                    pre_account_counts=pre_account_counts,
+                )
+                if _qualification_ready(latest):
+                    break
             await asyncio.sleep(poll_interval_seconds)
-            latest = inspect_cache(node, config)
     finally:
-        if getattr(node, "is_running", False):
-            node.stop()
+        node.stop()
         try:
             await asyncio.wait_for(run_task, timeout=10.0)
         except BaseException as exc:

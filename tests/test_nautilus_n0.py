@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import ast
+import asyncio
 import importlib
 import importlib.util
-import inspect
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -99,6 +100,90 @@ def make_own_book(
     return own_book
 
 
+class FakeQualificationCache:
+    def __init__(
+        self,
+        *,
+        public_book: OrderBook | None = None,
+        own_book: OwnOrderBook | None = None,
+    ) -> None:
+        self.public_book = public_book or make_public_book()
+        self.own_book = own_book or OwnOrderBook(INSTRUMENT_ID)
+        self.open_order_count = 1
+        self.inflight_order_count = 2
+        self.open_position_count = 3
+
+    def instrument(self, _instrument_id: InstrumentId) -> object:
+        return object()
+
+    def order_book(self, _instrument_id: InstrumentId) -> OrderBook:
+        return self.public_book
+
+    def own_order_book(self, _instrument_id: InstrumentId) -> OwnOrderBook:
+        return self.own_book
+
+    def account(self, _account_id: AccountId) -> object:
+        return object()
+
+    def orders_open_count(self, **_kwargs: Any) -> int:
+        return self.open_order_count
+
+    def orders_inflight_count(self, **_kwargs: Any) -> int:
+        return self.inflight_order_count
+
+    def positions_open_count(self, **_kwargs: Any) -> int:
+        return self.open_position_count
+
+    def apply_live_update(self) -> None:
+        self.public_book.add(
+            BookOrder(
+                side=OrderSide.BUY,
+                price=Price.from_str("1899"),
+                size=Quantity.from_str("2"),
+                order_id=99,
+            ),
+            0,
+            99,
+            99,
+        )
+        self.open_order_count = 4
+        self.inflight_order_count = 5
+        self.open_position_count = 6
+
+
+class FakeQualificationNode:
+    def __init__(
+        self,
+        *,
+        cache: FakeQualificationCache | None = None,
+        emit_live_update: bool,
+    ) -> None:
+        self.cache = cache or FakeQualificationCache()
+        self.emit_live_update = emit_live_update
+        self.is_running = False
+        self.stop_calls = 0
+        self.disposed = False
+
+    async def run_async(self) -> None:
+        await asyncio.sleep(0.002)
+        self.is_running = True
+        if self.emit_live_update:
+            await asyncio.sleep(0.01)
+            self.cache.apply_live_update()
+
+    def stop(self) -> None:
+        self.stop_calls += 1
+        self.is_running = False
+
+    def dispose(self) -> None:
+        self.disposed = True
+
+
+class FakeSlowStartingNode(FakeQualificationNode):
+    async def run_async(self) -> None:
+        await asyncio.sleep(0.02)
+
+
 def effective_bids(
     own_book: OwnOrderBook,
     *,
@@ -109,7 +194,7 @@ def effective_bids(
     return policy.view(make_public_book(), own_book, ts_now=ts_now).bids_to_dict()
 
 
-def test_accepted_own_liquidity_is_subtracted_from_public_bid() -> None:
+def test_confirmed_own_book_entry_is_subtracted_from_public_bid() -> None:
     assert effective_bids(make_own_book()) == {Decimal("1900"): Decimal("6")}
 
 
@@ -143,6 +228,88 @@ def test_accepted_buffer_hides_new_order_until_old_enough() -> None:
     }
 
 
+def test_inspect_cache_uses_current_unix_time_not_stale_book_timestamp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    public_book = make_public_book(bids=(("1900", "4"),))
+    own_book = make_own_book(size="4", ts_accepted=100)
+    cache = FakeQualificationCache(public_book=public_book, own_book=own_book)
+    node = FakeQualificationNode(cache=cache, emit_live_update=False)
+    node.is_running = True
+    config = n0_module().NautilusLighterN0Config(
+        trader_id="N0-TESTER",
+        account_id="LIGHTER-1",
+        instrument_id="ETH-PERP.LIGHTER",
+        accepted_buffer_ns=50,
+    )
+    monkeypatch.setattr(n0_module(), "time_ns", lambda: 150)
+
+    snapshot = n0_module().inspect_cache(node, config)
+
+    assert public_book.ts_last < 150
+    assert not snapshot.effective_bbo_available
+
+
+def test_cache_account_does_not_imply_private_or_reconciliation_readiness() -> None:
+    node = FakeQualificationNode(emit_live_update=False)
+    config = n0_module().NautilusLighterN0Config(
+        trader_id="N0-TESTER",
+        account_id="LIGHTER-1",
+        instrument_id="ETH-PERP.LIGHTER",
+    )
+
+    snapshot = n0_module().inspect_cache(node, config)
+
+    assert node.cache.account(DEFAULT_ACCOUNT_ID) is not None
+    assert not snapshot.node_running
+    assert not snapshot.private_streams_ready
+    assert not snapshot.startup_reconciliation
+
+
+def test_initial_book_presence_alone_is_not_live_l2_update_evidence() -> None:
+    node = FakeQualificationNode(emit_live_update=False)
+    node.is_running = True
+    baseline = node.cache.public_book.update_count
+    config = n0_module().NautilusLighterN0Config(
+        trader_id="N0-TESTER",
+        account_id="LIGHTER-1",
+        instrument_id="ETH-PERP.LIGHTER",
+    )
+
+    snapshot = n0_module().inspect_cache(
+        node,
+        config,
+        initial_book_update_count=baseline,
+    )
+
+    assert snapshot.initial_public_book_ready
+    assert snapshot.initial_book_update_count == baseline
+    assert snapshot.final_book_update_count == baseline
+    assert not snapshot.public_l2_live_update_seen
+
+
+def test_later_book_update_count_satisfies_live_l2_update_gate() -> None:
+    node = FakeQualificationNode(emit_live_update=False)
+    node.is_running = True
+    baseline = node.cache.public_book.update_count
+    node.cache.apply_live_update()
+    config = n0_module().NautilusLighterN0Config(
+        trader_id="N0-TESTER",
+        account_id="LIGHTER-1",
+        instrument_id="ETH-PERP.LIGHTER",
+    )
+
+    snapshot = n0_module().inspect_cache(
+        node,
+        config,
+        initial_book_update_count=baseline,
+    )
+
+    assert snapshot.initial_book_update_count == baseline
+    assert snapshot.final_book_update_count > baseline
+    assert snapshot.public_l2_live_update_seen
+
+
 def test_own_liquidity_can_remove_the_best_bid_level() -> None:
     public_book = make_public_book(bids=(("1900", "4"), ("1899", "7")))
     own_book = make_own_book(size="4")
@@ -150,16 +317,6 @@ def test_own_liquidity_can_remove_the_best_bid_level() -> None:
     view = policy.view(public_book, own_book)
     assert view.best_bid_price() == Price.from_str("1899")
     assert view.best_bid_size() == Quantity.from_str("7")
-
-
-def test_external_account_order_is_still_effective_book_liquidity() -> None:
-    external_order = make_managed_order(
-        strategy_id=StrategyId.from_str("EXTERNAL-ORDER"),
-        tag=None,
-    )
-    assert not n0_module().ManagedOrderGuard.is_managed(external_order, make_context())
-    external_book = make_own_book()
-    assert effective_bids(external_book) == {Decimal("1900"): Decimal("6")}
 
 
 def test_own_liquidity_is_subtracted_from_the_best_ask_too() -> None:
@@ -265,31 +422,185 @@ def test_external_order_is_not_managed() -> None:
     assert not n0_module().ManagedOrderGuard.is_managed(external, make_context())
 
 
-def test_n0_qualification_path_has_no_cancel_all_command() -> None:
-    source = inspect.getsource(n0_module())
-    assert "cancel_all_orders" not in source
-    forbidden_write_or_transport_symbols = (
+def test_n0_qualification_path_has_no_order_command_api_calls() -> None:
+    source_path = Path(n0_module().__file__ or "")
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    called_names = {
+        call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id
+        for call in ast.walk(tree)
+        if isinstance(call, ast.Call) and isinstance(call.func, (ast.Attribute, ast.Name))
+    }
+    forbidden_order_command_calls = {
         "create_order",
+        "create_market_order",
+        "place_order",
+        "submit_order",
+        "submit_order_list",
         "modify_order",
         "cancel_order",
+        "cancel_all_orders",
         "send_tx",
-        "next_nonce",
-        "SignerClient",
-        "websockets",
-        "aiohttp",
-    )
-    assert not any(symbol in source for symbol in forbidden_write_or_transport_symbols)
+        "send_tx_batch",
+    }
+
+    assert called_names.isdisjoint(forbidden_order_command_calls)
+    assert "add_strategy" not in called_names
 
 
 def test_n0_module_exists() -> None:
     assert importlib.util.find_spec("lighter_pmm.nautilus_n0") is not None
 
 
-def test_read_only_node_builds_with_own_order_books_enabled() -> None:
+def test_maker_only_api_key_confirmation_defaults_fail_closed() -> None:
     config = n0_module().NautilusLighterN0Config(
         trader_id="N0-TESTER",
         account_id="LIGHTER-1",
         instrument_id="ETH-PERP.LIGHTER",
+    )
+
+    assert not config.maker_only_api_key_confirmed
+
+
+def test_maker_only_api_key_confirmation_rejects_non_boolean_values() -> None:
+    with pytest.raises(ValueError, match="maker_only_api_key_confirmed must be a boolean"):
+        n0_module().NautilusLighterN0Config(
+            trader_id="N0-TESTER",
+            account_id="LIGHTER-1",
+            instrument_id="ETH-PERP.LIGHTER",
+            maker_only_api_key_confirmed="yes",  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize("environment", ("mainnet", "testnet"))
+def test_read_only_node_refuses_unconfirmed_maker_only_key(environment: str) -> None:
+    config = n0_module().NautilusLighterN0Config(
+        trader_id="N0-TESTER",
+        account_id="LIGHTER-1",
+        instrument_id="ETH-PERP.LIGHTER",
+        lighter_environment=environment,
+    )
+
+    with pytest.raises(
+        n0_module().MakerOnlyApiKeyConfirmationRequired,
+        match=r"maker-only.*ApproveIntegrator",
+    ):
+        n0_module().build_read_only_node(config)
+
+
+@pytest.mark.asyncio
+async def test_read_only_qualification_refuses_unconfirmed_maker_only_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = n0_module().NautilusLighterN0Config(
+        trader_id="N0-TESTER",
+        account_id="LIGHTER-1",
+        instrument_id="ETH-PERP.LIGHTER",
+    )
+
+    def unexpected_builder(_config: Any) -> Any:
+        pytest.fail("node construction must not occur before the maker-only arm gate")
+
+    monkeypatch.setattr(n0_module(), "build_read_only_node", unexpected_builder)
+
+    with pytest.raises(
+        n0_module().MakerOnlyApiKeyConfirmationRequired,
+        match=r"maker-only.*ApproveIntegrator",
+    ):
+        await n0_module().run_read_only_qualification(config)
+
+
+@pytest.mark.asyncio
+async def test_qualification_waits_for_running_and_subsequent_book_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    node = FakeQualificationNode(emit_live_update=True)
+    config = n0_module().NautilusLighterN0Config(
+        trader_id="N0-TESTER",
+        account_id="LIGHTER-1",
+        instrument_id="ETH-PERP.LIGHTER",
+        maker_only_api_key_confirmed=True,
+    )
+    monkeypatch.setattr(n0_module(), "build_read_only_node", lambda _config: node)
+
+    snapshot = await n0_module().run_read_only_qualification(
+        config,
+        timeout_seconds=0.1,
+        poll_interval_seconds=0.001,
+    )
+
+    assert snapshot.node_running
+    assert snapshot.private_streams_ready
+    assert snapshot.startup_reconciliation
+    assert snapshot.public_l2_live_update_seen
+    assert snapshot.initial_book_update_count < snapshot.final_book_update_count
+    assert snapshot.pre_open_order_count == 1
+    assert snapshot.post_open_order_count == 4
+    assert snapshot.pre_inflight_order_count == 2
+    assert snapshot.post_inflight_order_count == 5
+    assert snapshot.pre_position_count == 3
+    assert snapshot.post_position_count == 6
+    assert snapshot.clean_shutdown
+    assert node.stop_calls == 1
+    assert node.disposed
+
+
+@pytest.mark.asyncio
+async def test_qualification_does_not_treat_initial_book_as_live_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    node = FakeQualificationNode(emit_live_update=False)
+    config = n0_module().NautilusLighterN0Config(
+        trader_id="N0-TESTER",
+        account_id="LIGHTER-1",
+        instrument_id="ETH-PERP.LIGHTER",
+        maker_only_api_key_confirmed=True,
+    )
+    monkeypatch.setattr(n0_module(), "build_read_only_node", lambda _config: node)
+
+    snapshot = await n0_module().run_read_only_qualification(
+        config,
+        timeout_seconds=0.02,
+        poll_interval_seconds=0.001,
+    )
+
+    assert snapshot.node_running
+    assert snapshot.initial_public_book_ready
+    assert not snapshot.public_l2_live_update_seen
+    assert snapshot.initial_book_update_count == snapshot.final_book_update_count
+    assert snapshot.clean_shutdown
+
+
+@pytest.mark.asyncio
+async def test_qualification_stops_node_when_timeout_occurs_before_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    node = FakeSlowStartingNode(emit_live_update=False)
+    config = n0_module().NautilusLighterN0Config(
+        trader_id="N0-TESTER",
+        account_id="LIGHTER-1",
+        instrument_id="ETH-PERP.LIGHTER",
+        maker_only_api_key_confirmed=True,
+    )
+    monkeypatch.setattr(n0_module(), "build_read_only_node", lambda _config: node)
+
+    snapshot = await n0_module().run_read_only_qualification(
+        config,
+        timeout_seconds=0.001,
+        poll_interval_seconds=0.001,
+    )
+
+    assert not snapshot.node_running
+    assert snapshot.clean_shutdown
+    assert node.stop_calls == 1
+    assert node.disposed
+
+
+def test_confirmed_maker_only_key_permits_read_only_node_construction() -> None:
+    config = n0_module().NautilusLighterN0Config(
+        trader_id="N0-TESTER",
+        account_id="LIGHTER-1",
+        instrument_id="ETH-PERP.LIGHTER",
+        maker_only_api_key_confirmed=True,
     )
     node = n0_module().build_read_only_node(config)
     try:
@@ -307,6 +618,20 @@ def test_n0_exec_engine_config_enables_own_books_and_reconciliation() -> None:
     exec_config = n0_module()._read_only_exec_engine_config(config)
     assert exec_config.manage_own_order_books
     assert exec_config.reconciliation
+
+
+def test_qualification_snapshot_has_no_uninstrumented_attempt_counters() -> None:
+    node = FakeQualificationNode(emit_live_update=False)
+    config = n0_module().NautilusLighterN0Config(
+        trader_id="N0-TESTER",
+        account_id="LIGHTER-1",
+        instrument_id="ETH-PERP.LIGHTER",
+    )
+
+    snapshot = n0_module().inspect_cache(node, config)
+
+    assert not hasattr(snapshot, "counters")
+    assert not hasattr(n0_module(), "ReadOnlyCounters")
 
 
 def test_n0_dependency_uses_approved_nautilus_commit() -> None:
