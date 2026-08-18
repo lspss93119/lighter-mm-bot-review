@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lighter-pmm"
+version = "0.1.0"
+description = "Observe-only Robinhood Lighter PMM data and shadow-state foundation"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "lighter-sdk @ git+https://github.com/elliottech/lighter-python.git@da322db2ca4fb3fac56b463d0ade4e54960e32be",
+    "python-dotenv>=1,<2",
+    "websockets>=12,<16",
+    "aiohttp>=3.8.4,<4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8,<9",
+    "pytest-asyncio>=0.23,<1",
+    "ruff==0.16.0",
+    "mypy>=1.10,<2",
+]
+nautilus-n0 = [
+    "nautilus-trader @ git+https://github.com/nautechsystems/nautilus_trader.git@a6c463a19b528248ef76249e0ebbb93d0ba78660 ; python_version >= '3.12'",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "RUF"]
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+packages = ["lighter_pmm"]
+strict = true
